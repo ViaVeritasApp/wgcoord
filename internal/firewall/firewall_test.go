@@ -40,7 +40,9 @@ func TestRender(t *testing.T) {
 			)},
 			{Name: "bob", Addr: netip.MustParseAddr("10.8.0.102"), Rules: rules(t, [2]string{"10.42.0.0/16", ""})},
 		},
-		NAT: []netip.Prefix{netip.MustParsePrefix("172.30.0.0/24")},
+		Members: []netip.Prefix{netip.MustParsePrefix("10.8.0.11/32"), netip.MustParsePrefix("10.8.0.12/32")},
+		Carried: []netip.Prefix{netip.MustParsePrefix("10.42.1.0/24")},
+		NAT:     []netip.Prefix{netip.MustParsePrefix("172.30.0.0/24")},
 	}
 	want := `table inet wgcoord
 delete table inet wgcoord
@@ -49,9 +51,15 @@ table inet wgcoord {
 		type filter hook prerouting priority -110; policy accept;
 		iifname "wg0" ip saddr 10.8.0.101 jump client_0 comment "alice drop"
 		iifname "wg0" ip saddr 10.8.0.102 jump client_1 comment "bob"
+		iifname "wg0" ip saddr 10.8.0.11/32 accept
+		iifname "wg0" ip saddr 10.8.0.12/32 accept
+		iifname "wg0" ip saddr 10.8.0.0/24 counter drop
+		iifname "wg0" ip saddr 10.42.1.0/24 accept
+		iifname "wg0" counter drop
 	}
 	chain client_0 {
-		ct state established,related accept
+		ct state established ct direction reply accept
+		ct state related accept
 		ip daddr 10.8.0.1 tcp dport 51821 accept
 		ip daddr 10.8.0.1 icmp type echo-request accept
 		ip daddr 10.8.0.0/28 tcp dport 15432 accept
@@ -61,7 +69,8 @@ table inet wgcoord {
 		counter drop
 	}
 	chain client_1 {
-		ct state established,related accept
+		ct state established ct direction reply accept
+		ct state related accept
 		ip daddr 10.8.0.1 tcp dport 51821 accept
 		ip daddr 10.8.0.1 icmp type echo-request accept
 		ip daddr 10.42.0.0/16 accept

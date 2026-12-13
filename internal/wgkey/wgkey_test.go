@@ -76,3 +76,21 @@ func TestValid(t *testing.T) {
 		t.Error("Valid accepted empty string")
 	}
 }
+
+// Go's decoder ignores stray trailing bits that `wg` rejects, and one key `wg`
+// rejects fails the whole config, so only the canonical spelling may be stored.
+func TestCanonical(t *testing.T) {
+	good := base64.StdEncoding.EncodeToString(make([]byte, 32)) // "AAAA...AAA="
+	sloppy := good[:42] + "B="                                  // same 32 bytes, non-zero trailing bits
+	for _, in := range []string{good, sloppy, good[:20] + "\n" + good[20:]} {
+		got, err := Canonical(in)
+		if err != nil || got != good {
+			t.Errorf("Canonical(%q) = %q, %v; want %q", in, got, err, good)
+		}
+	}
+	for _, in := range []string{"", "!!!", base64.StdEncoding.EncodeToString(make([]byte, 31))} {
+		if _, err := Canonical(in); err == nil {
+			t.Errorf("Canonical(%q) accepted", in)
+		}
+	}
+}

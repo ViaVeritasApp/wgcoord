@@ -47,10 +47,6 @@ var (
 	internalUntil time.Time
 )
 
-// meshAvailable reports whether this host can hold a live tunnel at all;
-// indirected for tests.
-var meshAvailable = wgctl.Available
-
 // Seams for the live interface, replaced in tests.
 var (
 	wgApply      = wgctl.Apply
@@ -133,6 +129,9 @@ func Join(o JoinOptions) (*Joined, error) {
 	}
 	resp, err := register(cc, o.RequestedAddress)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkAssignment(resp.IPRange, resp.Address); err != nil {
 		return nil, err
 	}
 	cc.ID = resp.ID
@@ -230,7 +229,9 @@ func Sync(profile string) (*SyncResult, error) {
 		if !ok {
 			return fmt.Errorf("profile %q was removed during the heartbeat", name)
 		}
-		applyHeartbeat(fresh, &resp)
+		if err := applyHeartbeat(fresh, &resp); err != nil {
+			return err
+		}
 		res.Client = fresh
 		if c.ActiveProfile == name {
 			res.Applied = apply(fresh)
@@ -245,19 +246,33 @@ func Sync(profile string) (*SyncResult, error) {
 	return res, nil
 }
 
-// applyHeartbeat folds a heartbeat response into cc.
-func applyHeartbeat(cc *config.ClientConfig, resp *api.HeartbeatResponse) {
+// checkAssignment refuses an address that is not a plain host address inside
+// the mesh range. The address reaches a wg-quick config, whose directives run
+// commands as root on macOS.
+func checkAssignment(ipRange, address string) error {
+	ok, err := ipalloc.Usable(ipRange, address)
+	if err != nil {
+		return fmt.Errorf("refused the coordinator's answer: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("refused the coordinator's answer: address %q is not usable in %s", address, ipRange)
+	}
+	return nil
+}
+
+// applyHeartbeat folds a heartbeat response into cc, or refuses it whole.
+func applyHeartbeat(cc *config.ClientConfig, resp *api.HeartbeatResponse) error {
+	address, ipRange := orStr(resp.Address, cc.Address), orStr(resp.IPRange, cc.IPRange)
+	if err := checkAssignment(ipRange, address); err != nil {
+		return err
+	}
 	applyDelta(cc, resp)
-	if resp.Address != "" {
-		cc.Address = resp.Address
-	}
-	if resp.IPRange != "" {
-		cc.IPRange = resp.IPRange
-	}
+	cc.Address, cc.IPRange = address, ipRange
 	// Tracked verbatim: an empty value means the hub no longer offers an in-mesh
 	// control plane, and the client should stop preferring the old one.
 	cc.InternalURL = resp.ControlURL
 	cc.HubOnly = resp.HubOnly
+	return nil
 }
 
 // Run beats the active profile's coordinator until ctx is cancelled. It
@@ -320,6 +335,13 @@ func Run(ctx context.Context, logger *log.Logger) error {
 		logger.Printf("profile %q: client %q up; beating %s every %s", name, cc.Name, target, interval)
 		ticker = time.NewTicker(interval)
 		tick = ticker.C
+		// From the cached peers, so that after a reboot the first beat can
+		// already go through the tunnel.
+		if a, err := applyCached(name); err != nil {
+			logger.Printf("config: %v", err)
+		} else {
+			logApply(logger, name, a, &lastApply)
+		}
 		beat(logger, name, &lastApply)
 	}
 
@@ -336,6 +358,19 @@ func Run(ctx context.Context, logger *log.Logger) error {
 			beat(logger, cur, &lastApply)
 		}
 	}
+}
+
+// applyCached brings name's interface in line with its cached peers, unless
+// another profile became active meanwhile.
+func applyCached(name string) (Applied, error) {
+	out := Applied{Skipped: true}
+	err := mutate(false, func(c *config.Config) error {
+		if cc, ok := c.Profiles[name]; ok && c.ActiveProfile == name {
+			out = apply(cc)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // Activated is a profile brought up by Use or Up. Previous is the profile
@@ -660,9 +695,7 @@ func register(cc *config.ClientConfig, requestedAddr string) (*api.RegisterRespo
 }
 
 // beat runs one Sync (which re-applies), logging transient errors rather
-// than failing. An apply fault persists across beats, so lastApply carries it
-// and only a change is logged — otherwise one broken interface fills the log
-// every interval.
+// than failing.
 func beat(logger *log.Logger, profile string, lastApply *string) {
 	res, err := Sync(profile)
 	if err != nil {
@@ -672,10 +705,17 @@ func beat(logger *log.Logger, profile string, lastApply *string) {
 	if len(res.Resp.Add) > 0 || len(res.Resp.Remove) > 0 {
 		logger.Printf("peers changed (%s): +%d -%d", profile, len(res.Resp.Add), len(res.Resp.Remove))
 	}
-	if res.Applied.Skipped {
-		return // switched away mid-beat; the next poll picks up the new profile
+	logApply(logger, profile, res.Applied, lastApply)
+}
+
+// logApply reports an apply outcome. A fault persists across beats, so
+// lastApply carries it and only a change is logged — otherwise one broken
+// interface fills the log every interval.
+func logApply(logger *log.Logger, profile string, a Applied, lastApply *string) {
+	if a.Skipped {
+		return // switched away meanwhile; the next poll picks up the new profile
 	}
-	err = res.Applied.Err
+	err := a.Err
 	if errors.Is(err, wgctl.ErrUnsupported) {
 		err = nil // Control plane only on this host, not a fault.
 	}
@@ -743,8 +783,8 @@ func post(cc *config.ClientConfig, path string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	if base := internalBase(cc); base != "" {
-		retry, err := do(cc, base+path, buf, out, internalTimeout)
+	if base, dev := internalBase(cc); base != "" {
+		retry, err := doMesh(cc, dev, base+path, buf, out)
 		if err == nil {
 			return nil
 		}
@@ -755,14 +795,22 @@ func post(cc *config.ClientConfig, path string, body, out any) error {
 		log.Printf("control plane: %s over the mesh failed (%v) — using %s for the next %s",
 			path, err, cc.CoordinatorURL, internalCooldown)
 	}
-	_, err = do(cc, cc.CoordinatorURL+path, buf, out, requestTimeout)
+	_, err = do(httpClient, cc, cc.CoordinatorURL+path, buf, out, requestTimeout)
 	return err
+}
+
+func doMesh(cc *config.ClientConfig, dev, endpoint string, body []byte, out any) (retry bool, err error) {
+	hc, err := meshClient(cc, dev)
+	if err != nil {
+		return true, err
+	}
+	return do(hc, cc, endpoint, body, out, internalTimeout)
 }
 
 // do posts one request. retry reports whether the failure was a transport-level
 // one (dial, timeout, 5xx) — worth trying over another path — as opposed to a
 // definitive answer from the coordinator, which would be the same either way.
-func do(cc *config.ClientConfig, endpoint string, body []byte, out any, timeout time.Duration) (retry bool, err error) {
+func do(hc *http.Client, cc *config.ClientConfig, endpoint string, body []byte, out any, timeout time.Duration) (retry bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -771,7 +819,7 @@ func do(cc *config.ClientConfig, endpoint string, body []byte, out any, timeout 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cc.Token)
-	resp, err := httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("contact coordinator: %w", err)
 	}
@@ -793,26 +841,31 @@ func do(cc *config.ClientConfig, endpoint string, body []byte, out any, timeout 
 	return false, json.Unmarshal(data, out)
 }
 
-// internalBase returns the coordinator's in-mesh control URL when it is worth
-// trying: advertised by the hub, inside the mesh range, reachable through an
-// interface this host can actually bring up, and not cooling down from a
-// recent failure.
-func internalBase(cc *config.ClientConfig) string {
+// internalBase returns the coordinator's in-mesh control URL and the tunnel
+// device to reach it through, when it is worth trying: advertised by the hub,
+// inside the mesh range, behind a tunnel that is up, and not cooling down from
+// a recent failure.
+func internalBase(cc *config.ClientConfig) (base, dev string) {
 	if cc.InternalURL == "" || cc.InternalURL == cc.CoordinatorURL || cc.Address == "" {
-		return ""
+		return "", ""
 	}
 	if !inMesh(cc, cc.InternalURL) || !hasCoordinatorPeer(cc) {
-		return "" // no tunnel carries this address
+		return "", "" // no tunnel carries this address
 	}
-	if !meshAvailable() {
-		return "" // live apply is impossible here, so the mesh routes nowhere
+	if coolingDown() {
+		return "", ""
 	}
+	dev, up := meshDevice(cc)
+	if !up {
+		return "", ""
+	}
+	return cc.InternalURL, dev
+}
+
+func coolingDown() bool {
 	internalMu.Lock()
 	defer internalMu.Unlock()
-	if time.Now().Before(internalUntil) {
-		return ""
-	}
-	return cc.InternalURL
+	return time.Now().Before(internalUntil)
 }
 
 // resetInternal lifts the cooldown, e.g. when switching to another

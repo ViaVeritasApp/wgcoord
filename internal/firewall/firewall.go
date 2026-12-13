@@ -36,6 +36,8 @@ type Spec struct {
 	ControlPort int          // always reachable by hub-only clients
 	Mesh        netip.Prefix // the mesh range, the source of masqueraded traffic
 	Clients     []Client
+	Members     []netip.Prefix // mesh clients' own addresses
+	Carried     []netip.Prefix // ranges mesh clients carry
 	NAT         []netip.Prefix // destinations next to the coordinator
 }
 
@@ -70,7 +72,11 @@ func (s Spec) NeedsIPv6() bool {
 // Hub-only traffic is filtered in prerouting, before any DNAT (Kubernetes
 // ServiceLB, kube-proxy), so rules match the address and port the client
 // actually asked for, whether the hub delivers the packet locally or forwards
-// it. Replies to connections someone else opened are always allowed.
+// it. Replies to connections someone else opened are always allowed; packets of
+// a connection the client opened are checked every time, so a revoke ends it.
+//
+// Any other source must belong to a mesh client. WireGuard already enforces
+// that, unless its peer set is out of step with the registry.
 func Render(s Spec) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "table inet %s\ndelete table inet %s\ntable inet %s {\n", Table, Table, Table)
@@ -81,10 +87,24 @@ func Render(s Spec) string {
 			fmt.Fprintf(&b, "\t\tiifname %q %s saddr %s jump client_%d comment %q\n",
 				s.Interface, family(c.Addr), c.Addr, i, comment(c.Name))
 		}
+		from := func(p netip.Prefix, verdict string) {
+			fmt.Fprintf(&b, "\t\tiifname %q %s saddr %s %s\n", s.Interface, family(p.Addr()), p, verdict)
+		}
+		for _, p := range s.Members {
+			from(p, "accept")
+		}
+		if s.Mesh.IsValid() { // before Carried, which may hold a range wider than the mesh
+			from(s.Mesh, "counter drop")
+		}
+		for _, p := range s.Carried {
+			from(p, "accept")
+		}
+		fmt.Fprintf(&b, "\t\tiifname %q counter drop\n", s.Interface)
 		b.WriteString("\t}\n")
 		for i, c := range s.Clients {
 			fmt.Fprintf(&b, "\tchain client_%d {\n", i)
-			b.WriteString("\t\tct state established,related accept\n")
+			b.WriteString("\t\tct state established ct direction reply accept\n")
+			b.WriteString("\t\tct state related accept\n")
 			if s.Hub.IsValid() {
 				hf := family(s.Hub)
 				if s.ControlPort > 0 {

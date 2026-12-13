@@ -51,8 +51,22 @@ func PublicFromPrivate(privB64 string) (string, error) {
 	return base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
 }
 
+// Canonical returns s in the one spelling `wg` accepts. Go's decoder forgives
+// line breaks and stray trailing bits; `wg` does not, and it refuses a whole
+// config over one such key.
+func Canonical(s string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return "", fmt.Errorf("decode key: %w", err)
+	}
+	if len(raw) != 32 {
+		return "", fmt.Errorf("key is %d bytes, want 32", len(raw))
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
 // Valid reports whether s decodes to a 32-byte base64 WireGuard key.
 func Valid(s string) bool {
-	raw, err := base64.StdEncoding.DecodeString(s)
-	return err == nil && len(raw) == 32
+	_, err := Canonical(s)
+	return err == nil
 }

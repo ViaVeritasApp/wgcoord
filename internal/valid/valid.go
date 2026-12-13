@@ -27,7 +27,10 @@ func EndpointHost(h string) error {
 	if len(h) > 253 {
 		return fmt.Errorf("endpoint host too long")
 	}
-	if _, err := netip.ParseAddr(h); err == nil {
+	if a, err := netip.ParseAddr(h); err == nil {
+		if a.Zone() != "" { // a zone may hold any text, and means nothing to another host
+			return fmt.Errorf("endpoint host %q must not carry an IPv6 zone", h)
+		}
 		return nil // valid IPv4/IPv6 literal
 	}
 	for _, r := range h {

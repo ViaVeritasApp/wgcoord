@@ -23,8 +23,11 @@ var output = func(name string, args ...string) (string, error) {
 	return string(out), err
 }
 
-// runRoute runs a route-changing command; replaced in tests.
-var runRoute = run
+// runRoute and runWG run commands that change routes and peers; replaced in tests.
+var (
+	runRoute = run
+	runWG    = run
+)
 
 // TagsRoutes reports whether this platform finds wgcoord's routes by a kernel
 // tag (Linux), so stale ones can be cleaned up without a record of them.

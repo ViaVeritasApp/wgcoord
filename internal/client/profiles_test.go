@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -343,5 +344,101 @@ func TestRenameActiveProfile(t *testing.T) {
 	}
 	if c := load(t); c.ActiveProfile != "vv" || c.Profiles["vv"] == nil {
 		t.Fatalf("got %+v", c)
+	}
+}
+
+// answering returns a coordinator whose every answer assigns address and
+// ipRange, and runs onHit before each one.
+func answering(t *testing.T, address, ipRange string, onHit func()) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		onHit()
+		_ = json.NewEncoder(w).Encode(api.RegisterResponse{ID: "id", Name: "n", Address: address, IPRange: ipRange})
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+var badAssignments = []struct{ name, address, ipRange string }{
+	{"injected hook", "10.8.0.5/24\nPostUp = touch /tmp/pwned #", "10.8.0.0/24"},
+	{"hook in an IPv6 zone", "fe80::1%x\nPostUp = touch /tmp/pwned #", "fe80::/64"},
+	{"outside the range", "192.168.1.5", "10.8.0.0/24"},
+	{"not a range", "10.8.0.5", "10.8.0.0/24\nPostUp = x"},
+}
+
+func TestJoinRefusesBadAssignment(t *testing.T) {
+	for _, tt := range badAssignments {
+		t.Run(tt.name, func(t *testing.T) {
+			f := withProfiles(t, "", nil)
+			srv := answering(t, tt.address, tt.ipRange, func() {})
+			if _, err := Join(JoinOptions{CoordinatorURL: srv.URL, Token: "t"}); err == nil {
+				t.Fatal("joined")
+			}
+			if config.Exists() || len(f.take()) != 0 {
+				t.Fatal("a refused answer was saved or applied")
+			}
+		})
+	}
+}
+
+func TestSyncRefusesBadAssignment(t *testing.T) {
+	for _, tt := range badAssignments {
+		t.Run(tt.name, func(t *testing.T) {
+			f := withProfiles(t, "vv", map[string]string{"vv": "wg0"})
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(api.HeartbeatResponse{Address: tt.address, IPRange: tt.ipRange,
+					Add: []api.Peer{{ID: "p1", PublicKey: "pk1"}}})
+			}))
+			t.Cleanup(s.Close)
+			setURL(t, "vv", s.URL)
+			if _, err := Sync("vv"); err == nil {
+				t.Fatal("accepted")
+			}
+			cc := load(t).Profiles["vv"]
+			if cc.Address != "10.8.0.2" || cc.IPRange != "10.8.0.0/24" || len(cc.Peers) != 0 || len(f.take()) != 0 {
+				t.Fatalf("a refused answer was saved or applied: %+v", cc)
+			}
+		})
+	}
+}
+
+// After a reboot the interface is gone. The first beat carries the token, so
+// the cached tunnel comes up before it.
+func TestRunBringsTheTunnelUpBeforeTheFirstBeat(t *testing.T) {
+	f := withProfiles(t, "vv", map[string]string{"vv": "wg0"})
+	srv := answering(t, "10.8.0.2", "10.8.0.0/24", func() { f.log("beat") })
+	setURL(t, "vv", srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, log.New(&bytes.Buffer{}, "", 0)) }()
+	waitFor(t, func() bool { return hasEvent(f, "beat") })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ev := f.take(); ev[0] != "up wg0 key-vv" {
+		t.Fatalf("order = %v", ev)
+	}
+}
+
+// A tunnel that can't come up must not stop the beats: they use the public URL.
+func TestRunBeatsWithoutATunnel(t *testing.T) {
+	f := withProfiles(t, "vv", map[string]string{"vv": "wg0"})
+	wgApply = func(wgctl.Interface) error { return errors.New("no tun device") }
+	srv := answering(t, "10.8.0.2", "10.8.0.0/24", func() { f.log("beat") })
+	setURL(t, "vv", srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, log.New(&logs, "", 0)) }()
+	waitFor(t, func() bool { return hasEvent(f, "beat") })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "no tun device"); n != 1 {
+		t.Fatalf("apply error logged %d times; want 1:\n%s", n, logs.String())
 	}
 }

@@ -16,6 +16,8 @@ func TestEndpointHost(t *testing.T) {
 		{"dns hostname", "vpn.viaveritas.app", true},
 		{"hostname with hyphen", "wg-gateway-1.example", true},
 		{"empty", "", false},
+		{"ipv6 zone", "fe80::1%eth0", false},
+		{"ipv6 zone with a comment", "fe80::1%#", false},
 		{"newline injection", "1.2.3.4\nPersistentKeepalive = 1", false},
 		{"carriage return", "host\rEndpoint = evil", false},
 		{"space", "1.2.3.4 evil", false},

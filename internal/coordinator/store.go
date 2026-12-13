@@ -386,7 +386,9 @@ func (s *Store) RenameClient(oldName, newName string) error {
 	})
 }
 
-// RegenToken rotates a client's token and returns the new plaintext.
+// RegenToken rotates a client's token and returns the new plaintext. It also
+// forgets the client's key, which whoever held the old token may have
+// registered, so the client is off the mesh until it joins again.
 func (s *Store) RegenToken(name string) (string, error) {
 	tok, err := token.Generate()
 	if err != nil {
@@ -398,6 +400,7 @@ func (s *Store) RegenToken(name string) (string, error) {
 			return notFound(name)
 		}
 		c.TokenHash = token.Hash(tok)
+		c.PublicKey, c.Endpoint = "", ""
 		c.UpdatedAt = nowRFC3339()
 		return nil
 	})

@@ -414,14 +414,15 @@ func coordTokenCmd() *cobra.Command {
 		Use:     "regenerate <name>",
 		Aliases: []string{"regen", "new"},
 		Args:    cobra.ExactArgs(1),
-		Short:   "Rotate a client's auth token, invalidating the old one",
+		Short:   "Rotate a client's auth token and cut it off until it re-joins",
 		RunE: func(_ *cobra.Command, args []string) error {
 			tok, err := coordinator.NewStore().RegenToken(args[0])
 			if err != nil {
 				return err
 			}
 			fmt.Printf("New token for %q:\n  %s\n", args[0], tok)
-			fmt.Println("The previous token is now invalid; update the client and re-run its join/heartbeat.")
+			fmt.Println("The previous token and the client's current key are now invalid: it is off the mesh until it")
+			fmt.Println("re-joins with the new token. Don't rely on an SSH session over the mesh to run that join.")
 			return nil
 		},
 	})

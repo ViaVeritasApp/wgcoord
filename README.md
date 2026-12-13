@@ -41,10 +41,13 @@ and heartbeats to stay in sync.
 **The control plane moves inside the mesh once the tunnel is up.** `register`
 always uses the public URL, since no tunnel exists yet. Every response carries
 the hub's in-mesh URL (e.g. `http://10.8.0.1:51821`), and heartbeats prefer it.
-On a transport failure (dial error, timeout, 5xx) the client uses the public URL
-for 5 minutes; a `401`/`403` is not retried, since it proves the mesh path works.
-`register` carries the token in the clear, so serve the control plane over
-[HTTPS](#https).
+Those requests are bound to the tunnel interface, so the token never crosses
+another network in the clear. With the tunnel down, or on a transport failure
+(dial error, timeout, 5xx), the client uses the public URL; after a failure it
+keeps to it for 5 minutes. A `401`/`403` is not retried, since it proves the mesh
+path works.
+`register` and every fallback send the token over the public URL, so serve the
+control plane over [HTTPS](#https).
 
 ## Install
 
@@ -116,7 +119,7 @@ Management commands edit `config.json` under a file lock; a running
 | `coordinator grant add <client> <cidr\|group\|all>…` | Let a hub-only client reach it; `--port` narrows it. | `wgcoord coordinator grant add laptop staging` |
 | `coordinator grant remove <client> <cidr\|group\|all>…` | Revoke (aliases `rm`, `revoke`); enforced within ~15s. | `wgcoord coordinator grant remove laptop staging` |
 | `coordinator grant list [<client>]` | Show grants and what they resolve to. | `wgcoord coordinator grant list laptop` |
-| `coordinator token regenerate <name>` | Rotate a token; the old one stops working at once (aliases `regen`, `new`). | `wgcoord coordinator token regenerate laptop` |
+| `coordinator token regenerate <name>` | Rotate a token and cut the client off until it re-joins: the old token stops at once, its key leaves the hub within ~15s (aliases `regen`, `new`). | `wgcoord coordinator token regenerate laptop` |
 | `coordinator blacklist <name>` | Refuse a client (`403`), drop it from the hub, and from every peer on their next heartbeat. | `wgcoord coordinator blacklist laptop` |
 | `coordinator blacklist remove <name>` | Lift it; the client rejoins on its next heartbeat. | `wgcoord coordinator blacklist remove laptop` |
 
@@ -180,7 +183,7 @@ than the active one. See [Profiles](#profiles-several-coordinators).
 | `--server` | (required) | Control-plane URL. |
 | `--token` | (required) | Token from `coordinator client add`. |
 | `--public-ip` | (none) | This node's public IP/host. Omit behind NAT to be dial-out only. |
-| `--address` | auto | Request a mesh IP (granted if free). |
+| `--address` | auto | Request a mesh IP (granted if free). A hub-only client's is set with `coordinator client add --address`. |
 | `--interface` | `wg0` | Interface name. |
 | `--wg-port` | `51820` | Local WireGuard UDP port — also the port peers dial. |
 | `--keepalive` | `25` | Persistent keepalive, seconds. |
@@ -335,6 +338,8 @@ The laptops join with the usual `client join` and no `--public-ip`.
 - Grants and group edits take effect at the coordinator's next reconcile (≤15s),
   online or not. Hub-only clients can always reach the coordinator's control
   port and ping it.
+- A hub-only client's mesh address is the coordinator's to set; asking for another
+  one at join is refused.
 - The coordinator must run Linux with `nft` installed. If the firewall can't be
   applied, hub-only clients are left off its interface until it can, and the
   reason is logged.
@@ -443,8 +448,9 @@ live mesh.
 
 ### Heartbeat fails: `invalid or missing auth token` / `client is blacklisted`
 
-`401` means the token was regenerated. A client can't take a new token in place,
-so re-join as above. `403` means it is blacklisted:
+`401` means the token was regenerated, which also takes the client off the mesh.
+A client can't take a new token in place, so re-join as above, over a path other
+than the mesh. `403` means it is blacklisted:
 
 ```bash
 sudo wgcoord coordinator blacklist remove node2  # on the hub
@@ -462,8 +468,9 @@ sudo wg-quick up /etc/wgcoord/wg0.conf
 
 ### `control plane: … over the mesh failed … using <url> for the next 5m0s`
 
-Heartbeats still work over the public URL. Either the tunnel to the hub is down,
-or the hub's TLS certificate doesn't cover its mesh address.
+Heartbeats still work over the public URL. The tunnel interface is up, but either
+the hub doesn't answer through it or the hub's TLS certificate doesn't cover its
+mesh address.
 
 ```bash
 sudo wgcoord client status                       # the coordinator row's key
@@ -612,5 +619,6 @@ make e2e         # end-to-end suite in Docker (needs WireGuard and nftables in t
 `make e2e` runs [e2e/run.sh](e2e/run.sh): a coordinator, two k3s-like nodes with
 emulated pod ranges, two hub-only clients and a database reachable only through
 a NAT route, checked across grants, group edits, revokes, blacklisting, mode
-switches, a missing `nft` and a coordinator restart. `KEEP=1 make e2e` leaves the
+switches, a missing `nft`, a config `wg` refuses, token rotation, attempts to get
+around the grants and a coordinator restart. `KEEP=1 make e2e` leaves the
 containers running.

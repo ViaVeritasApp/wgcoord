@@ -1,6 +1,7 @@
 package client
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,24 +10,39 @@ import (
 
 	"wgcoord/internal/api"
 	"wgcoord/internal/config"
-	"wgcoord/internal/wgctl"
 )
 
 // meshConfig is a joined client whose "mesh" is loopback, so httptest servers
-// count as in-range in-mesh addresses.
+// count as in-range in-mesh addresses and the loopback device as its tunnel.
 func meshConfig(t *testing.T, internalURL, publicURL string) *config.ClientConfig {
 	t.Helper()
 	internalUntil = time.Time{} // package state: no cooldown carried between tests
-	meshAvailable = func() bool { return true }
-	t.Cleanup(func() { meshAvailable = wgctl.Available })
+	lo := loopback(t)
+	meshDevice = func(*config.ClientConfig) (string, bool) { return lo, true }
+	t.Cleanup(func() { meshDevice = tunnelDevice })
 	return &config.ClientConfig{
 		CoordinatorURL: publicURL,
 		InternalURL:    internalURL,
 		Token:          "tok",
-		Address:        "127.0.0.2",
+		Address:        "127.0.0.1",
 		IPRange:        "127.0.0.0/8",
 		Peers:          []config.Peer{{ID: api.CoordinatorPeerID, Name: "coordinator"}},
 	}
+}
+
+func loopback(t *testing.T) string {
+	t.Helper()
+	ifs, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range ifs {
+		if i.Flags&net.FlagLoopback != 0 && i.Flags&net.FlagUp != 0 {
+			return i.Name
+		}
+	}
+	t.Skip("no loopback interface")
+	return ""
 }
 
 // countingServer answers heartbeats with the given status, tallying hits.
@@ -74,7 +90,7 @@ func TestPostFallsBackWhenMeshUnreachable(t *testing.T) {
 		t.Fatalf("want 1 public hit after fallback, got %d", publicHits)
 	}
 	// The failure must arm the cooldown, so the next beat skips the dead path.
-	if base := internalBase(cc); base != "" {
+	if base, _ := internalBase(cc); base != "" {
 		t.Fatalf("mesh path still preferred after failure: %q", base)
 	}
 	if err := post(cc, "/heartbeat", api.HeartbeatRequest{}, &resp); err != nil {
@@ -96,6 +112,24 @@ func TestPostFallsBackOnServerError(t *testing.T) {
 	}
 	if meshHits != 1 || publicHits != 1 {
 		t.Fatalf("want mesh 1 / public 1, got mesh %d / public %d", meshHits, publicHits)
+	}
+}
+
+// The in-mesh URL is plain HTTP. If the mesh address isn't on this host, the
+// request must fail here instead of following the default route with the token.
+func TestPostNeverLeavesFromAnotherAddress(t *testing.T) {
+	var meshHits, publicHits int
+	mesh := countingServer(t, http.StatusOK, &meshHits)
+	public := countingServer(t, http.StatusOK, &publicHits)
+	cc := meshConfig(t, mesh.URL, public.URL)
+	cc.Address = "192.0.2.1" // TEST-NET: never assigned
+
+	var resp api.HeartbeatResponse
+	if err := post(cc, "/heartbeat", api.HeartbeatRequest{}, &resp); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if meshHits != 0 || publicHits != 1 {
+		t.Fatalf("want mesh 0 / public 1, got mesh %d / public %d", meshHits, publicHits)
 	}
 }
 
@@ -143,13 +177,15 @@ func TestInternalBaseGating(t *testing.T) {
 		{"no mesh address yet", func(cc *config.ClientConfig) { cc.Address = "" }},
 		{"url outside the mesh range", func(cc *config.ClientConfig) { cc.InternalURL = "http://203.0.113.1:51821" }},
 		{"coordinator peer missing", func(cc *config.ClientConfig) { cc.Peers = nil }},
-		{"host cannot apply a tunnel", func(_ *config.ClientConfig) { meshAvailable = func() bool { return false } }},
+		{"tunnel is not up", func(_ *config.ClientConfig) {
+			meshDevice = func(*config.ClientConfig) (string, bool) { return "", false }
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cc := meshConfig(t, "http://127.0.0.1:51821", "http://203.0.113.1:51821")
 			tt.mutate(cc)
-			if base := internalBase(cc); base != "" {
+			if base, _ := internalBase(cc); base != "" {
 				t.Fatalf("want the public URL, got %q", base)
 			}
 		})

@@ -410,12 +410,13 @@ the new route without the second command.
 | Who uses a group? | `coordinator group show <name>` |
 | Revoke one grant | `coordinator grant remove alice staging` |
 | Block a client now | `coordinator blacklist alice` |
+| Lost laptop, same person | `coordinator token regenerate alice`, then re-join |
 | Offboard | `coordinator client remove alice` |
 | Promote to a full mesh member | `coordinator client mode alice mesh --clear-grants` |
 | Move a server to hub-only | `coordinator route remove <name> …`, then `coordinator client mode <name> hub-only` |
 
 A revoke takes effect at the coordinator's next reconcile, within 15 seconds,
-whether or not the client is online. So does moving a mesh client to hub-only:
+whether or not the client is online. Connections already open stop too. So does moving a mesh client to hub-only:
 until that reconcile, it keeps the full access it had as a mesh client. The client's own WireGuard config catches up
 on its next heartbeat, but nothing depends on that.
 
@@ -436,8 +437,13 @@ The `counter drop` line at the end of a client's chain counts blocked packets.
   A rule matches the address and port the client asked for, whether the
   coordinator delivers the packet itself or forwards it, and whatever kube-proxy
   or ServiceLB later rewrites it to.
-- Replies (`ct state established,related`) always pass, so a mesh node can open a
-  connection to a hub-only client and get answers.
+- Replies (`ct direction reply`) always pass, so a mesh node can open a connection
+  to a hub-only client and get answers. Packets of a connection the client opened
+  are checked against its grants every time, not just the first.
+- Traffic in the mesh range that belongs to no known client is dropped, so a
+  source address the registry doesn't list gets nothing.
+- The coordinator sets a hub-only client's address. The client can't change it when
+  it joins, so it can't move out from under its chain.
 - Forwarding: when hub-only clients or NAT routes exist, the coordinator sets
   `net.ipv4.ip_forward=1` (and IPv6 forwarding for IPv6 ranges). It never turns
   forwarding off, because Kubernetes or Docker may depend on it.
@@ -453,6 +459,8 @@ The `counter drop` line at the end of a client's chain counts blocked packets.
   coordinator that isn't Linux), hub-only clients are left off the coordinator's
   interface and the reason is logged once. Forwarding may already be on, so
   passing their traffic unfiltered is not an option.
+- Access is taken away peer by peer before anything is added, so one entry that
+  `wg` refuses can't hold up a revoke.
 
 ## Troubleshooting
 
@@ -493,7 +501,12 @@ sudo nft list chain inet wgcoord nat_routes
 
 Wait 15 seconds for the reconcile, then check `coordinator grant list alice` and
 `coordinator group show` for each group she holds. Another grant may cover the
-same address, and `all` covers everything routed.
+same address, and `all` covers everything routed. If neither explains it, look
+for an apply error:
+
+```bash
+sudo journalctl -u wgcoord-coordinator -n 50
+```
 
 ## Limits
 

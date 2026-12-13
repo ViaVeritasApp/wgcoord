@@ -11,6 +11,7 @@ package wgctl
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"wgcoord/internal/config"
+	"wgcoord/internal/wgkey"
 )
 
 // wgRunDir holds userspace tunnel sockets and wg-quick's name mapping (var for tests).
@@ -150,22 +152,109 @@ func wgSyncconf(dev string, iface Interface) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := run("wg", "syncconf", dev, tmpName); err != nil {
-		return fmt.Errorf("wg syncconf %s: %w", dev, err)
+	if err := runWG("wg", "syncconf", dev, tmpName); err != nil {
+		err = fmt.Errorf("wg syncconf %s: %w", dev, err)
+		// `wg` refuses the whole file over one bad line; still revoke.
+		return errors.Join(err, narrow(dev, iface.Peers))
 	}
 	return nil
 }
 
-// RemovePeer drops a single peer from the live interface immediately.
-func RemovePeer(ifaceName, publicKey string) error {
+// Tunnel returns the device of a configured interface when it is up with the
+// given public key. Profiles may share an interface name, so a device that
+// exists may be another profile's.
+func Tunnel(name, publicKey string) (string, bool) {
+	if !Available() {
+		return "", false
+	}
+	dev, up := realInterface(name)
+	return dev, up && carries(dev, publicKey)
+}
+
+func carries(dev, publicKey string) bool {
+	out, err := output("wg", "show", dev, "public-key")
+	return err == nil && canonicalKey(strings.TrimSpace(out)) == canonicalKey(publicKey)
+}
+
+// Narrow takes away from the live interface whatever iface does not grant, and
+// adds nothing. Unlike `wg syncconf` it works peer by peer, so a config `wg`
+// refuses can't keep a revoked or re-addressed peer alive. An interface that
+// is not up holds nothing to take away.
+func Narrow(iface Interface) error {
 	if !Available() {
 		return ErrUnsupported
 	}
-	dev, up := realInterface(ifaceName)
+	dev, up := realInterface(iface.Name)
 	if !up {
-		return fmt.Errorf("remove peer from %s: interface is not up", ifaceName)
+		return nil
 	}
-	return run("wg", "set", dev, "peer", publicKey, "remove")
+	return narrow(dev, iface.Peers)
+}
+
+func narrow(dev string, peers []Peer) error {
+	out, err := output("wg", "show", dev, "allowed-ips")
+	if err != nil {
+		return fmt.Errorf("list peers on %s: %w", dev, err)
+	}
+	granted := map[string][]netip.Prefix{}
+	for _, p := range peers {
+		k := canonicalKey(p.PublicKey)
+		granted[k] = append(granted[k], parsePrefixes(strings.Join(p.AllowedIPs, ","))...)
+	}
+	var errs []error
+	for _, line := range strings.Split(out, "\n") {
+		k, ips, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok {
+			continue
+		}
+		live := parsePrefixes(strings.ReplaceAll(ips, " ", ","))
+		want, known := granted[k]
+		var kept []string
+		for _, p := range live {
+			if covered(p, want) {
+				kept = append(kept, p.String())
+			}
+		}
+		switch {
+		case known && len(kept) == len(live):
+			continue
+		case len(kept) == 0:
+			err = runWG("wg", "set", dev, "peer", k, "remove")
+		default: // keep the peer: removing it would drop its session
+			err = runWG("wg", "set", dev, "peer", k, "allowed-ips", strings.Join(kept, ","))
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// parsePrefixes parses a comma-separated prefix list, skipping what isn't one.
+func parsePrefixes(list string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range strings.Split(list, ",") {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
+}
+
+func covered(p netip.Prefix, by []netip.Prefix) bool {
+	for _, q := range by {
+		if q.Bits() <= p.Bits() && q.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalKey(k string) string {
+	if c, err := wgkey.Canonical(k); err == nil {
+		return c
+	}
+	return k
 }
 
 // Down removes the interface entirely.
@@ -206,7 +295,7 @@ func RenderQuickConfig(iface Interface) string {
 	var b strings.Builder
 	b.WriteString("[Interface]\n")
 	if iface.Address != "" {
-		fmt.Fprintf(&b, "Address = %s\n", iface.Address)
+		fmt.Fprintf(&b, "Address = %s\n", clean(iface.Address))
 	}
 	fmt.Fprintf(&b, "PrivateKey = %s\n", iface.PrivateKey)
 	if iface.ListenPort > 0 {

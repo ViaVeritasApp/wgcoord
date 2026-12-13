@@ -10,13 +10,16 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"wgcoord/internal/config"
 	"wgcoord/internal/firewall"
 	"wgcoord/internal/ipalloc"
+	"wgcoord/internal/valid"
 	"wgcoord/internal/wgctl"
+	"wgcoord/internal/wgkey"
 )
 
 const reconcileInterval = 15 * time.Second
@@ -36,12 +39,14 @@ type Service struct {
 	last map[string]string
 }
 
-// enforcer is the host side of hub-only enforcement, swappable in tests.
+// enforcer is the host side of reconcile, swappable in tests.
 type enforcer struct {
 	available func() bool
 	apply     func(firewall.Spec) error
 	forward   func(v6 bool) (bool, error)
 	routes    func(iface string, want []string) error
+	narrow    func(wgctl.Interface) error
+	wire      func(wgctl.Interface) error
 }
 
 var hostEnforcer = enforcer{
@@ -52,6 +57,8 @@ var hostEnforcer = enforcer{
 		_, err := wgctl.SyncRoutes(iface, want, nil)
 		return err
 	},
+	narrow: wgctl.Narrow,
+	wire:   wgctl.Apply,
 }
 
 func NewService(logger *log.Logger) *Service {
@@ -111,9 +118,17 @@ func (s *Service) Serve(ctx context.Context) error {
 	}
 }
 
-// reconcile brings the host in line with the registry: the firewall first,
-// then the interface (written as an inspectable .conf and applied live), then
-// the kernel routes the hub needs to forward hub-only traffic.
+// reconcile brings the host in line with the registry. The order matters: the
+// firewall knows hub-only clients by address, so an address it stops covering
+// must leave the interface first, and one it starts covering joins after.
+//
+//  1. take away from the interface what the registry no longer grants
+//  2. apply the firewall
+//  3. apply the interface (also written as an inspectable .conf), then the
+//     kernel routes the hub needs to forward hub-only traffic
+//
+// With no hub-only clients left, the firewall comes last: it stays until the
+// interface is known to match the registry.
 func (s *Service) reconcile() {
 	cc, err := Load()
 	if err != nil {
@@ -121,17 +136,31 @@ func (s *Service) reconcile() {
 		return
 	}
 	spec := firewallSpec(cc)
-	includeHubOnly := s.enforce(spec)
-	iface, err := desiredInterface(cc, includeHubOnly)
+	all, err := desiredInterface(cc, true)
 	if err != nil {
 		s.log.Printf("reconcile: %v", err)
 		return
+	}
+	var problems []string
+	all.Peers, problems = vetPeers(all.Peers, lookupHost)
+	s.note("peers", strings.Join(problems, "; "))
+	if err := s.fw.narrow(all); err != nil && !errors.Is(err, wgctl.ErrUnsupported) {
+		s.note("narrow", err.Error())
+	} else {
+		s.note("narrow", "")
+	}
+
+	iface, includeHubOnly := all, true
+	if len(spec.Clients) > 0 {
+		if includeHubOnly = s.enforce(spec); !includeHubOnly {
+			iface.Peers = withoutHubOnly(cc, all.Peers)
+		}
 	}
 	confPath := filepath.Join(config.Dir(), cc.Interface+".conf")
 	if err := wgctl.WriteConfigFile(confPath, iface); err != nil {
 		s.log.Printf("reconcile: write %s: %v", confPath, err)
 	}
-	if err := wgctl.Apply(iface); err != nil {
+	if err := s.fw.wire(iface); err != nil {
 		if errors.Is(err, wgctl.ErrUnsupported) {
 			s.warnUnsupported.Do(func() {
 				s.log.Printf("live apply unavailable on this host; wrote %s — bring it up manually with `wg-quick up %s`", confPath, confPath)
@@ -141,7 +170,89 @@ func (s *Service) reconcile() {
 		s.log.Printf("reconcile: apply %s: %v", cc.Interface, err)
 		return
 	}
+	if len(spec.Clients) == 0 {
+		s.enforce(spec)
+	}
 	s.syncHubRoutes(cc, includeHubOnly && len(spec.Clients) > 0)
+}
+
+// lookupTimeout bounds resolving every endpoint hostname in one reconcile.
+const lookupTimeout = 5 * time.Second
+
+func lookupHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// vetPeers returns peers in a form `wg` accepts, and what it had to leave out.
+// `wg` refuses a whole config over one bad key or endpoint, and clients choose
+// both. A peer without an endpoint still works: the hub learns its address
+// from its handshake.
+func vetPeers(peers []wgctl.Peer, lookup func(context.Context, string) ([]netip.Addr, error)) ([]wgctl.Peer, []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
+	out := make([]wgctl.Peer, 0, len(peers))
+	var problems []string
+	for _, p := range peers {
+		key, err := wgkey.Canonical(p.PublicKey)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("peer %s left out: %v", strings.Join(p.AllowedIPs, ", "), err))
+			continue
+		}
+		p.PublicKey = key
+		if p.Endpoint != "" {
+			ep, err := resolveEndpoint(ctx, p.Endpoint, lookup)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("endpoint %q ignored: %v", p.Endpoint, err))
+			}
+			p.Endpoint = ep
+		}
+		out = append(out, p)
+	}
+	return out, problems
+}
+
+// resolveEndpoint turns host:port into ip:port.
+func resolveEndpoint(ctx context.Context, endpoint string, lookup func(context.Context, string) ([]netip.Addr, error)) (string, error) {
+	host, rawPort, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return "", err
+	}
+	port, err := strconv.ParseUint(rawPort, 10, 16)
+	if err != nil || port == 0 {
+		return "", fmt.Errorf("invalid port %q", rawPort)
+	}
+	if err := valid.EndpointHost(host); err != nil {
+		return "", err
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		addrs, err := lookup(ctx, host)
+		if err != nil {
+			return "", err
+		}
+		if len(addrs) == 0 {
+			return "", fmt.Errorf("%s has no address", host)
+		}
+		addr = addrs[0]
+	}
+	return netip.AddrPortFrom(addr.Unmap(), uint16(port)).String(), nil
+}
+
+// withoutHubOnly drops hub-only clients from peers.
+func withoutHubOnly(cc *config.CoordinatorConfig, peers []wgctl.Peer) []wgctl.Peer {
+	hubOnly := map[string]bool{}
+	for _, c := range cc.Clients {
+		if k, err := wgkey.Canonical(c.PublicKey); err == nil && c.HubOnly {
+			hubOnly[k] = true
+		}
+	}
+	var out []wgctl.Peer
+	for _, p := range peers {
+		if !hubOnly[p.PublicKey] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // enforce applies the firewall for spec and reports whether hub-only clients
@@ -239,17 +350,34 @@ func firewallSpec(cc *config.CoordinatorConfig) firewall.Spec {
 		}
 		spec.Clients = append(spec.Clients, firewall.Client{Name: c.Name, Addr: a, Rules: effectiveRules(cc, c)})
 	}
-	for _, r := range resolveRoutes(cc, cc.NATRoutes) {
-		if p, err := netip.ParsePrefix(r); err == nil {
-			spec.NAT = append(spec.NAT, p)
+	// The same sources desiredInterface allows mesh clients.
+	for _, c := range cc.Clients {
+		if c.Blacklisted || c.PublicKey == "" || c.HubOnly {
+			continue
 		}
+		if a, err := netip.ParseAddr(c.Address); err == nil {
+			spec.Members = append(spec.Members, netip.PrefixFrom(a, a.BitLen()))
+		}
+		spec.Carried = append(spec.Carried, prefixes(resolveRoutes(cc, c.Routes))...)
 	}
+	spec.NAT = prefixes(resolveRoutes(cc, cc.NATRoutes))
 	return spec
 }
 
+func prefixes(cidrs []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range cidrs {
+		if p, err := netip.ParsePrefix(r); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // desiredInterface renders the hub's interface. Hub-only clients get their
-// own /32 only; they are left out entirely when includeHubOnly is false, which
-// is how the hub fails closed when it cannot enforce their grants.
+// own /32 only, and no endpoint: they dial the hub. They are left out entirely
+// when includeHubOnly is false, which is how the hub fails closed when it
+// cannot enforce their grants.
 func desiredInterface(cc *config.CoordinatorConfig, includeHubOnly bool) (wgctl.Interface, error) {
 	bits, err := ipalloc.PrefixBits(cc.IPRange)
 	if err != nil {
@@ -265,13 +393,13 @@ func desiredInterface(cc *config.CoordinatorConfig, includeHubOnly bool) (wgctl.
 		if c.Blacklisted || c.PublicKey == "" || (c.HubOnly && !includeHubOnly) {
 			continue
 		}
-		routes := resolveRoutes(cc, c.Routes)
+		routes, endpoint := resolveRoutes(cc, c.Routes), c.Endpoint
 		if c.HubOnly {
-			routes = nil
+			routes, endpoint = nil, ""
 		}
 		iface.Peers = append(iface.Peers, wgctl.Peer{
 			PublicKey:  c.PublicKey,
-			Endpoint:   c.Endpoint,
+			Endpoint:   endpoint,
 			AllowedIPs: allowedIPs(c.Address, routes),
 		})
 	}

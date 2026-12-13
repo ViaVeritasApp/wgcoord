@@ -252,6 +252,57 @@ W coordinator coordinator blacklist remove alice >/dev/null
 eventually 40 "alice → development after unblacklisting" open alice 10.8.0.11 15432
 
 # ---------------------------------------------------------------------------
+step "Trying to get around the grants"
+register() { # <host> <token> <json>: POST /register as the client would
+	x "$1" "curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $2' -H 'Content-Type: application/json' -d '$3' http://172.28.0.10:51821/register"
+}
+ALICEKEY=$(x alice "wg show wg0 public-key")
+got=$(register alice "$TOK_AL" "{\"public_key\":\"$ALICEKEY\",\"requested_address\":\"10.8.0.150\"}")
+expect "alice can't move to another mesh address (got $got)" test "$got" = 409
+got=$(register alice "$TOK_AL" "{\"public_key\":\"$ALICEKEY\",\"public_endpoint\":\"fe80::1%nope\"}")
+expect "alice can't register an endpoint wg refuses (got $got)" test "$got" = 400
+
+# ---------------------------------------------------------------------------
+step "Revoking a grant with a connection open"
+dx -d node1 socat -u TCP-LISTEN:17000,fork,reuseaddr OPEN:/tmp/ticks,creat,append
+W coordinator coordinator grant add alice 10.8.0.11/32 --port tcp/17000 >/dev/null
+ticks() { x node1 "wc -l </tmp/ticks 2>/dev/null || echo 0"; }
+growing() { local a; a=$(ticks); sleep 4; [[ "$(ticks)" -gt "$a" ]]; }
+quiet() { ! growing; }
+eventually 30 "alice can open the granted port" x alice "socat -T1 - TCP:10.8.0.11:17000,connect-timeout=2 </dev/null"
+dx -d alice sh -c '(while sleep 1; do echo tick; done) | socat -u - TCP:10.8.0.11:17000'
+eventually 15 "her connection carries data" growing
+W coordinator coordinator grant remove alice 10.8.0.11/32 >/dev/null
+eventually 40 "it carries nothing after the revoke" quiet
+x alice "pkill -f 'TCP:10.8.0.11:17000'"
+
+# ---------------------------------------------------------------------------
+step "Revoking while wg refuses the coordinator's config"
+x coordinator 'mv /usr/bin/wg /usr/bin/wg.real && printf "#!/bin/sh\n[ \"\$1\" = syncconf ] && { echo refused >&2; exit 1; }\nexec /usr/bin/wg.real \"\$@\"\n" >/usr/bin/wg && chmod +x /usr/bin/wg'
+W coordinator coordinator blacklist alice >/dev/null
+eventually 30 "alice's peer still leaves the coordinator" peers coordinator 3
+refuse "alice ✗ development" open alice 10.8.0.11 15432
+expect "bob keeps his access" open bob 10.42.1.10 8080
+expect "mesh traffic is unaffected" open node1 10.42.2.10 8080
+x coordinator "mv /usr/bin/wg.real /usr/bin/wg"
+W coordinator coordinator blacklist remove alice >/dev/null
+eventually 40 "alice → development once wg accepts the config again" open alice 10.8.0.11 15432
+
+# ---------------------------------------------------------------------------
+step "The token stays inside the tunnel"
+stop alice client
+x alice "nft 'add table inet seen; add chain inet seen out { type filter hook output priority 0; }; add rule inet seen out oifname wg0 tcp dport 51821 counter; add rule inet seen out oifname != wg0 ip daddr 10.8.0.1 counter'"
+seen() { x alice "nft list chain inet seen out" | awk '/counter/ {print $(NF-2)}' | sed -n "$1p"; }
+W alice client sync >/dev/null
+expect "with the tunnel up, the heartbeat goes through it" test "$(seen 1)" -gt 0
+x alice "ip link del wg0"
+expect "with the tunnel down, it still reaches the coordinator" W alice client sync
+expect "and nothing left in the clear for the mesh address" test "$(seen 2)" -eq 0
+x alice "nft delete table inet seen"
+dx -d alice sh -c 'wgcoord client run >>/var/log/wgcoord.log 2>&1'
+eventually 30 "alice → development again" open alice 10.8.0.11 15432
+
+# ---------------------------------------------------------------------------
 step "Switching alice to mesh and back"
 errs "mesh switch with grants needs --clear-grants" "--clear-grants" coordinator coordinator client mode alice mesh
 W coordinator coordinator client mode alice mesh --clear-grants >/dev/null
@@ -287,6 +338,15 @@ eventually 40 "alice → development after restart" open alice 10.8.0.11 15432
 refuse "alice ✗ production after restart" open alice 10.8.0.11 35432
 expect "the firewall table is back" x coordinator "nft list table inet wgcoord"
 eventually 30 "bob → node2 pod after restart" open bob 10.42.2.10 8080
+
+# ---------------------------------------------------------------------------
+step "Regenerating a token cuts the old key off"
+TOK_BO=$(W coordinator coordinator token regenerate bob | sed -n 2p | tr -d ' ')
+eventually 30 "bob ✗ node1 pod with the old key" closed bob 10.42.1.10 8080
+stop bob client
+W bob client profile remove default >/dev/null
+expect "bob re-joins with the new token" join bob "$TOK_BO"
+eventually 40 "bob → node1 pod again" open bob 10.42.1.10 8080
 
 # ---------------------------------------------------------------------------
 step "CLI refusals"

@@ -3,6 +3,7 @@ package coordinator
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -61,32 +62,30 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, clientID
 	if !decode(w, r, &req) {
 		return
 	}
-	if !wgkey.Valid(req.PublicKey) {
+	key, err := wgkey.Canonical(req.PublicKey)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "public_key must be a 32-byte base64 WireGuard key")
 		return
 	}
-	if req.PublicEndpoint != "" {
-		if err := valid.EndpointHost(req.PublicEndpoint); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	if !checkEndpoint(w, req.PublicEndpoint, req.ListenPort) {
+		return
 	}
 	var resp api.RegisterResponse
-	err := s.store.Mutate(func(cc *config.CoordinatorConfig) error {
+	err = s.store.Mutate(func(cc *config.CoordinatorConfig) error {
 		self := findByID(cc, clientID)
 		if self == nil {
 			return errClientGone
 		}
 		if req.RequestedAddress != "" && req.RequestedAddress != self.Address {
+			if self.HubOnly { // the firewall knows it by this address
+				return fmt.Errorf("%q is a hub-only client, so only the coordinator can set its address (`wgcoord coordinator client add --address`)", self.Name)
+			}
 			if err := checkAddrFree(cc, req.RequestedAddress, self.ID); err != nil {
 				return err
 			}
 			self.Address = req.RequestedAddress
-			if self.HubOnly {
-				cc.UpdatedAt = nowRFC3339() // mesh clients route this address via the hub
-			}
 		}
-		self.PublicKey = req.PublicKey
+		self.PublicKey = key
 		self.ListenPort = pickPort(req.ListenPort, cc.ClientWGPort)
 		self.Endpoint = endpointFrom(req.PublicEndpoint, self.ListenPort)
 		self.UpdatedAt = nowRFC3339()
@@ -115,11 +114,8 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, clientI
 	if !decode(w, r, &req) {
 		return
 	}
-	if req.PublicEndpoint != "" {
-		if err := valid.EndpointHost(req.PublicEndpoint); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	if !checkEndpoint(w, req.PublicEndpoint, req.ListenPort) {
+		return
 	}
 	have := make(map[string]bool, len(req.Have))
 	for _, id := range req.Have {
@@ -135,8 +131,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, clientI
 
 		// Identity may change on any beat (e.g. public IP); bumping UpdatedAt
 		// propagates it to peers.
-		if req.PublicKey != "" && wgkey.Valid(req.PublicKey) {
-			self.PublicKey = req.PublicKey
+		if key, err := wgkey.Canonical(req.PublicKey); err == nil && key != self.PublicKey {
+			self.PublicKey = key
+			self.UpdatedAt = nowRFC3339()
 		}
 		self.ListenPort = pickPort(pickPort(req.ListenPort, self.ListenPort), cc.ClientWGPort)
 		if req.PublicEndpoint != "" {
@@ -261,6 +258,22 @@ func allowedIPs(addr string, routes []string) []string {
 }
 
 // --- small HTTP helpers ---
+
+// checkEndpoint answers 400 and returns false unless the endpoint a client
+// reports can be programmed. Empty and 0 mean unset.
+func checkEndpoint(w http.ResponseWriter, host string, port int) bool {
+	if host != "" {
+		if err := valid.EndpointHost(host); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+	}
+	if port < 0 || port > 65535 {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid listen_port %d", port))
+		return false
+	}
+	return true
+}
 
 func pickPort(preferred, fallback int) int {
 	if preferred > 0 {

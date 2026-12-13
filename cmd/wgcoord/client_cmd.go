@@ -126,7 +126,7 @@ func clientJoinCmd() *cobra.Command {
 	c.Flags().StringVar(&iface, "interface", "wg0", "WireGuard interface name")
 	c.Flags().IntVar(&wgPort, "wg-port", 0, "local WireGuard UDP port (default 51820)")
 	c.Flags().StringVar(&publicIP, "public-ip", "", "this node's public IP/host to share with peers")
-	c.Flags().StringVar(&address, "address", "", "request a specific mesh IP (granted if free)")
+	c.Flags().StringVar(&address, "address", "", "request a specific mesh IP (granted if free; a hub-only client can't pick one)")
 	c.Flags().StringArrayVar(&peerEndpoints, "peer-endpoint", nil,
 		"dial a peer at a different address than the coordinator advertises: <peer>=<host[:port]>, or <peer>=- to drop its endpoint (repeatable)")
 	c.Flags().IntVar(&keepalive, "keepalive", 0, "persistent-keepalive seconds toward peers (default 25)")
